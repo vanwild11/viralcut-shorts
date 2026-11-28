@@ -1,0 +1,146 @@
+name: Build
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  macos-arm64:
+    name: macOS arm64
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements-desktop.txt pyinstaller
+      - name: Download Whisper model
+        run: |
+          python -c "from huggingface_hub import snapshot_download; snapshot_download('Systran/faster-whisper-small', local_dir='build/whisper-small', allow_patterns=['model.bin','config.json','tokenizer.json','vocabulary.txt'])"
+      - name: Unit tests (critical)
+        run: >-
+          python -m unittest
+          tests.test_analyze tests.test_render tests.test_cut_pauses
+          tests.test_reactions tests.test_ytdlp_ffmpeg tests.test_diagnostics
+          tests.test_monitor -v
+      - name: Build
+        run: pyinstaller ViralCut.spec --noconfirm --clean
+      - name: Package
+        run: |
+          VERSION=$(python tools/version.py)
+          ditto -c -k --sequesterRsrc --keepParent "dist/ViralCut Shorts.app" "ViralCut-Shorts-${VERSION}-macOS-arm64.zip"
+          shasum -a 256 "ViralCut-Shorts-${VERSION}-macOS-arm64.zip" > "SHA256SUMS-macos-arm64.txt"
+          cat "SHA256SUMS-macos-arm64.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-arm64
+          path: |
+            ViralCut-Shorts-*-macOS-arm64.zip
+            SHA256SUMS-macos-arm64.txt
+
+  macos-intel:
+    name: macOS x86_64
+    runs-on: macos-15-intel
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements-desktop.txt pyinstaller
+      - name: Download Whisper model
+        run: |
+          python -c "from huggingface_hub import snapshot_download; snapshot_download('Systran/faster-whisper-small', local_dir='build/whisper-small', allow_patterns=['model.bin','config.json','tokenizer.json','vocabulary.txt'])"
+      - name: Unit tests (critical)
+        run: >-
+          python -m unittest
+          tests.test_analyze tests.test_render tests.test_cut_pauses
+          tests.test_reactions tests.test_ytdlp_ffmpeg tests.test_diagnostics
+          tests.test_monitor -v
+      - name: Build
+        run: VIRALCUT_FORCE_DISCRETE_GPU=1 pyinstaller ViralCut.spec --noconfirm --clean
+      - name: Verify architecture
+        run: |
+          file "dist/ViralCut Shorts.app/Contents/MacOS/ViralCutShorts" | grep -q x86_64
+      - name: Package
+        run: |
+          VERSION=$(python tools/version.py)
+          ditto -c -k --sequesterRsrc --keepParent "dist/ViralCut Shorts.app" "ViralCut-Shorts-${VERSION}-macOS-x86_64.zip"
+          shasum -a 256 "ViralCut-Shorts-${VERSION}-macOS-x86_64.zip" > "SHA256SUMS-macos-x86_64.txt"
+          cat "SHA256SUMS-macos-x86_64.txt"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: macos-x86_64
+          path: |
+            ViralCut-Shorts-*-macOS-x86_64.zip
+            SHA256SUMS-macos-x86_64.txt
+
+  windows:
+    name: Windows 10/11 x64
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+          cache: pip
+      - name: Install dependencies
+        run: pip install -r requirements-desktop.txt pyinstaller
+      - name: Download Whisper model
+        shell: pwsh
+        run: |
+          python -c "from huggingface_hub import snapshot_download; snapshot_download('Systran/faster-whisper-small', local_dir='build/whisper-small', allow_patterns=['model.bin','config.json','tokenizer.json','vocabulary.txt'])"
+      - name: Unit tests (critical)
+        run: >-
+          python -m unittest
+          tests.test_analyze tests.test_render tests.test_cut_pauses
+          tests.test_reactions tests.test_ytdlp_ffmpeg tests.test_diagnostics
+          tests.test_monitor -v
+      - name: Build
+        run: pyinstaller ViralCut.spec --noconfirm --clean
+      - name: Smoke test (headless HTTP)
+        shell: pwsh
+        run: |
+          $env:VIRALCUT_HEADLESS = "1"
+          $env:VIRALCUT_DATA = "$env:RUNNER_TEMP\vc-smoke"
+          $env:VIRALCUT_PORT = "8799"
+          $proc = Start-Process -FilePath "dist\ViralCutShorts\ViralCutShorts.exe" -PassThru
+          try {
+            $base = "http://127.0.0.1:8799"
+            $ok = $false
+            for ($i = 0; $i -lt 120; $i++) {
+              Start-Sleep -Milliseconds 500
+              try {
+                $r = Invoke-WebRequest -UseBasicParsing "$base/api/health" -TimeoutSec 2
+                if ($r.StatusCode -eq 200) { $ok = $true; break }
+              } catch { }
+            }
+            if (-not $ok) { throw "Приложение не ответило на /api/health" }
+            $diag = Invoke-RestMethod "$base/api/diagnostics?tail=5" -TimeoutSec 5
+            if (-not $diag.report) { throw "/api/diagnostics вернул пустой отчёт" }
+          } finally {
+            if ($proc -and -not $proc.HasExited) { Stop-Process -Id $proc.Id -Force }
+          }
+      - name: Package
+        shell: pwsh
+        run: |
+          $v = python tools/version.py
+          Compress-Archive -Path dist\ViralCutShorts -DestinationPath "ViralCut-Shorts-$v-windows-x64.zip"
+          $hash = (Get-FileHash "ViralCut-Shorts-$v-windows-x64.zip" -Algorithm SHA256).Hash.ToLower()
+          "$hash  ViralCut-Shorts-$v-windows-x64.zip" | Out-File -Encoding ascii SHA256SUMS-windows.txt
+          Get-Content SHA256SUMS-windows.txt
+      - uses: actions/upload-artifact@v4
+        with:
+          name: windows
+          path: |
+            ViralCut-Shorts-*-windows-x64.zip
+            SHA256SUMS-windows.txt
